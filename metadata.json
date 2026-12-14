@@ -1,0 +1,6 @@
+{
+  "name": "SALA VIRTUAL",
+  "description": "Plataforma Integrada de Ensino, Aprendizagem e Gestão Educativa — O conhecimento não tem distância.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
