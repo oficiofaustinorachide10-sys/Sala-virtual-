@@ -138,6 +138,7 @@ export const subjects = pgTable('subjects', {
   name: text('name').notNull(),
   code: text('code').notNull(),
   description: text('description'),
+  isTechnology: boolean('is_technology').notNull().default(false),
   syllabusUnits: jsonb('syllabus_units').$type<string[]>().notNull().default([]),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -192,6 +193,11 @@ export const classrooms = pgTable('classrooms', {
   isLocked: boolean('is_locked').notNull().default(false),
   recordingConsent: boolean('recording_consent').notNull().default(false),
   allowStudentDraw: boolean('allow_student_draw').notNull().default(false),
+  slides: jsonb('slides')
+    .$type<Array<{ id: string; title: string; content?: string; imageData?: string; mimeType?: string }>>()
+    .notNull()
+    .default([]),
+  activeSlideIndex: integer('active_slide_index').notNull().default(0),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -209,6 +215,10 @@ export const classroomParticipants = pgTable(
     status: text('status').notNull().default('admitted'), // waiting | admitted | removed | left
     isMuted: boolean('is_muted').notNull().default(false),
     handRaised: boolean('hand_raised').notNull().default(false),
+    leaveCount: integer('leave_count').notNull().default(0),
+    blockedForSession: boolean('blocked_for_session').notNull().default(false),
+    presenceConfirmed: boolean('presence_confirmed').notNull().default(false),
+    activeSeconds: integer('active_seconds').notNull().default(0),
     joinedAt: timestamp('joined_at').defaultNow().notNull(),
     leftAt: timestamp('left_at'),
   },

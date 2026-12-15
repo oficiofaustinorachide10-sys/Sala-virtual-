@@ -18,6 +18,7 @@ import {
   classroomPolls,
   classroomWhiteboards,
   messages,
+  attendance,
   notifications,
   auditLogs,
 } from '../../db/schema.ts';
@@ -26,7 +27,12 @@ import {
   hasInstitutionPermission,
   type AuthRequest,
 } from '../../middleware/auth.ts';
-import { pushNotificationToUser } from '../realtime.ts';
+import {
+  broadcastToRoom,
+  finalizeRoomFromRealtime,
+  pushNotificationToUser,
+} from '../realtime.ts';
+import { isTechnologySubject } from '../classroomHelpers.ts';
 
 export const academicRouter = Router();
 academicRouter.use(requireAuth);
@@ -629,6 +635,7 @@ academicRouter.get('/subjects', async (req: AuthRequest, res) => {
         name: subjects.name,
         code: subjects.code,
         description: subjects.description,
+        isTechnology: subjects.isTechnology,
         syllabusUnits: subjects.syllabusUnits,
       })
       .from(subjects)
@@ -639,7 +646,12 @@ academicRouter.get('/subjects', async (req: AuthRequest, res) => {
       ? await query.where(eq(subjects.institutionId, institutionId)).orderBy(desc(subjects.createdAt))
       : await query.orderBy(desc(subjects.createdAt)).limit(60);
 
-    res.json({ subjects: rows });
+    res.json({
+      subjects: rows.map((r) => ({
+        ...r,
+        isTechnology: isTechnologySubject(r.name, r.description, r.isTechnology),
+      })),
+    });
   } catch (error) {
     console.error('Error fetching subjects:', error);
     res.status(500).json({ error: 'Erro ao carregar disciplinas.' });
@@ -649,7 +661,7 @@ academicRouter.get('/subjects', async (req: AuthRequest, res) => {
 academicRouter.post('/subjects', async (req: AuthRequest, res) => {
   try {
     const profile = req.profile!;
-    const { institutionId, courseId, classId, name, code, description, syllabusUnits } =
+    const { institutionId, courseId, classId, name, code, description, syllabusUnits, isTechnology } =
       req.body as Record<string, unknown>;
     const instId = Number(institutionId);
     const cId = Number(courseId);
@@ -674,6 +686,12 @@ academicRouter.post('/subjects', async (req: AuthRequest, res) => {
       ? syllabusUnits.filter((u): u is string => typeof u === 'string').slice(0, 25)
       : ['Unidade 1: Introdução e Fundamentos'];
 
+    const descText = typeof description === 'string' ? description.trim().slice(0, 1000) : null;
+    const resolvedTech =
+      typeof isTechnology === 'boolean'
+        ? isTechnology
+        : isTechnologySubject(name.trim(), descText, false);
+
     const [created] = await db
       .insert(subjects)
       .values({
@@ -683,7 +701,8 @@ academicRouter.post('/subjects', async (req: AuthRequest, res) => {
         teacherId: profile.id,
         name: name.trim().slice(0, 120),
         code: (typeof code === 'string' && code.trim()) || `DISC-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-        description: typeof description === 'string' ? description.trim().slice(0, 1000) : null,
+        description: descText,
+        isTechnology: resolvedTech,
         syllabusUnits: units,
       })
       .returning();
@@ -919,6 +938,13 @@ academicRouter.post('/documents', async (req: AuthRequest, res) => {
       })
       .returning();
 
+    if (typeof classroomId === 'number') {
+      broadcastToRoom(classroomId, {
+        type: 'classroom:doc-added',
+        document: doc,
+      });
+    }
+
     res.status(201).json({ document: doc });
   } catch (error) {
     console.error('Error uploading document:', error);
@@ -936,6 +962,8 @@ academicRouter.get('/classrooms', async (req: AuthRequest, res) => {
         institutionId: classrooms.institutionId,
         subjectId: classrooms.subjectId,
         subjectName: subjects.name,
+        subjectDescription: subjects.description,
+        subjectIsTechnology: subjects.isTechnology,
         classId: classrooms.classId,
         hostId: classrooms.hostId,
         hostName: profiles.fullName,
@@ -952,6 +980,8 @@ academicRouter.get('/classrooms', async (req: AuthRequest, res) => {
         isLocked: classrooms.isLocked,
         recordingConsent: classrooms.recordingConsent,
         allowStudentDraw: classrooms.allowStudentDraw,
+        slides: classrooms.slides,
+        activeSlideIndex: classrooms.activeSlideIndex,
         createdAt: classrooms.createdAt,
       })
       .from(classrooms)
@@ -962,7 +992,12 @@ academicRouter.get('/classrooms', async (req: AuthRequest, res) => {
       ? await baseQuery.where(eq(classrooms.institutionId, institutionId)).orderBy(desc(classrooms.createdAt))
       : await baseQuery.orderBy(desc(classrooms.createdAt)).limit(50);
 
-    res.json({ classrooms: rows });
+    res.json({
+      classrooms: rows.map((r) => ({
+        ...r,
+        subjectIsTechnology: isTechnologySubject(r.subjectName, r.subjectDescription, r.subjectIsTechnology),
+      })),
+    });
   } catch (error) {
     console.error('Error listing classrooms:', error);
     res.status(500).json({ error: 'Erro ao carregar salas virtuais.' });
@@ -1023,6 +1058,8 @@ academicRouter.post('/classrooms', async (req: AuthRequest, res) => {
         visibility: ['class', 'institution', 'public'].includes(String(visibility)) ? String(visibility) : 'institution',
         requiresApproval: Boolean(requiresApproval),
         status: 'scheduled',
+        slides: [],
+        activeSlideIndex: 0,
       })
       .returning();
 
@@ -1075,6 +1112,30 @@ academicRouter.post('/classrooms/join-by-code', async (req: AuthRequest, res) =>
       return;
     }
 
+    if (room.status === 'ended' && room.hostId !== profile.id && profile.globalRole !== 'superadmin') {
+      res.status(403).json({ error: 'Esta aula já foi terminada pelo professor.' });
+      return;
+    }
+
+    if (room.hostId !== profile.id && profile.globalRole !== 'superadmin') {
+      const [participant] = await db
+        .select()
+        .from(classroomParticipants)
+        .where(
+          and(
+            eq(classroomParticipants.classroomId, room.id),
+            eq(classroomParticipants.profileId, profile.id),
+          ),
+        );
+      if (participant?.blockedForSession) {
+        res.status(403).json({
+          error:
+            'Acesso bloqueado nesta aula por excesso de saídas (mais de 3 saídas). Poderá participar na próxima aula.',
+        });
+        return;
+      }
+    }
+
     res.json({ classroom: room });
   } catch (error) {
     console.error('Error joining room by code:', error);
@@ -1084,6 +1145,7 @@ academicRouter.post('/classrooms/join-by-code', async (req: AuthRequest, res) =>
 
 academicRouter.get('/classrooms/:id', async (req: AuthRequest, res) => {
   try {
+    const profile = req.profile!;
     const classroomId = Number(req.params.id);
     const [room] = await db
       .select({
@@ -1091,6 +1153,8 @@ academicRouter.get('/classrooms/:id', async (req: AuthRequest, res) => {
         institutionId: classrooms.institutionId,
         subjectId: classrooms.subjectId,
         subjectName: subjects.name,
+        subjectDescription: subjects.description,
+        subjectIsTechnology: subjects.isTechnology,
         hostId: classrooms.hostId,
         hostName: profiles.fullName,
         title: classrooms.title,
@@ -1106,6 +1170,8 @@ academicRouter.get('/classrooms/:id', async (req: AuthRequest, res) => {
         isLocked: classrooms.isLocked,
         recordingConsent: classrooms.recordingConsent,
         allowStudentDraw: classrooms.allowStudentDraw,
+        slides: classrooms.slides,
+        activeSlideIndex: classrooms.activeSlideIndex,
       })
       .from(classrooms)
       .innerJoin(subjects, eq(classrooms.subjectId, subjects.id))
@@ -1115,6 +1181,29 @@ academicRouter.get('/classrooms/:id', async (req: AuthRequest, res) => {
     if (!room) {
       res.status(404).json({ error: 'Sala virtual não encontrada.' });
       return;
+    }
+
+    if (room.hostId !== profile.id && profile.globalRole !== 'superadmin') {
+      const [myParticipant] = await db
+        .select()
+        .from(classroomParticipants)
+        .where(
+          and(
+            eq(classroomParticipants.classroomId, classroomId),
+            eq(classroomParticipants.profileId, profile.id),
+          ),
+        );
+      if (myParticipant?.blockedForSession) {
+        res.status(403).json({
+          error:
+            'Foi expulso e bloqueado desta aula por ultrapassar 3 saídas. Poderá participar na próxima aula.',
+        });
+        return;
+      }
+      if (room.status === 'ended') {
+        res.status(403).json({ error: 'Esta aula já foi terminada pelo professor.' });
+        return;
+      }
     }
 
     const chatRows = await db
@@ -1154,22 +1243,166 @@ academicRouter.get('/classrooms/:id', async (req: AuthRequest, res) => {
         status: classroomParticipants.status,
         isMuted: classroomParticipants.isMuted,
         handRaised: classroomParticipants.handRaised,
+        leaveCount: classroomParticipants.leaveCount,
+        blockedForSession: classroomParticipants.blockedForSession,
+        presenceConfirmed: classroomParticipants.presenceConfirmed,
+        activeSeconds: classroomParticipants.activeSeconds,
       })
       .from(classroomParticipants)
       .innerJoin(profiles, eq(classroomParticipants.profileId, profiles.id))
       .where(eq(classroomParticipants.classroomId, classroomId));
 
+    const attendanceRows =
+      room.status === 'ended'
+        ? participants
+            .filter((p) => p.role === 'student')
+            .map((p) => ({
+              studentId: p.profileId,
+              fullName: p.fullName,
+              status: p.presenceConfirmed && !p.blockedForSession ? 'present' : 'absent',
+              presenceConfirmed: p.presenceConfirmed,
+              activeSeconds: p.activeSeconds,
+              durationMinutes: Math.max(1, Math.round(p.activeSeconds / 60)),
+              leaveCount: p.leaveCount,
+              blockedForSession: p.blockedForSession,
+            }))
+        : [];
+
     res.json({
-      classroom: room,
+      classroom: {
+        ...room,
+        subjectIsTechnology: isTechnologySubject(
+          room.subjectName,
+          room.subjectDescription,
+          room.subjectIsTechnology,
+        ),
+      },
       messages: chatRows,
       polls,
       documents: docs,
       whiteboardElements: wb?.elements ?? [],
       participants,
+      attendanceReport: attendanceRows,
     });
   } catch (error) {
     console.error('Error loading classroom detail:', error);
     res.status(500).json({ error: 'Erro ao carregar dados da sala.' });
+  }
+});
+
+academicRouter.post('/classrooms/:id/slides', async (req: AuthRequest, res) => {
+  try {
+    const profile = req.profile!;
+    const classroomId = Number(req.params.id);
+    const [room] = await db.select().from(classrooms).where(eq(classrooms.id, classroomId));
+    if (!room) {
+      res.status(404).json({ error: 'Sala não encontrada.' });
+      return;
+    }
+
+    const allowed =
+      room.hostId === profile.id ||
+      (await hasInstitutionPermission(profile, room.institutionId, ['institution_admin', 'director']));
+    if (!allowed) {
+      res.status(403).json({ error: 'Apenas o docente responsável pode gerir os slides da aula.' });
+      return;
+    }
+
+    const { slides, activeSlideIndex } = req.body as {
+      slides?: Array<{ id: string; title: string; content?: string; imageData?: string; mimeType?: string }>;
+      activeSlideIndex?: number;
+    };
+
+    const sanitizedSlides = Array.isArray(slides)
+      ? slides.slice(0, 40).map((s, idx) => ({
+          id: String(s.id || `slide-${idx + 1}`),
+          title: String(s.title || `Diapositivo ${idx + 1}`).slice(0, 140),
+          content: typeof s.content === 'string' ? s.content.slice(0, 4000) : undefined,
+          imageData: typeof s.imageData === 'string' ? s.imageData.slice(0, 1500000) : undefined,
+          mimeType: typeof s.mimeType === 'string' ? s.mimeType : undefined,
+        }))
+      : room.slides;
+
+    const nextIdx =
+      typeof activeSlideIndex === 'number' && Number.isInteger(activeSlideIndex)
+        ? Math.max(0, Math.min(activeSlideIndex, Math.max(0, sanitizedSlides.length - 1)))
+        : room.activeSlideIndex;
+
+    const [updated] = await db
+      .update(classrooms)
+      .set({ slides: sanitizedSlides, activeSlideIndex: nextIdx })
+      .where(eq(classrooms.id, classroomId))
+      .returning();
+
+    broadcastToRoom(classroomId, {
+      type: 'classroom:slide-sync',
+      slides: updated.slides,
+      activeSlideIndex: updated.activeSlideIndex,
+    });
+
+    res.json({ slides: updated.slides, activeSlideIndex: updated.activeSlideIndex });
+  } catch (error) {
+    console.error('Error saving classroom slides:', error);
+    res.status(500).json({ error: 'Erro ao guardar apresentação de slides.' });
+  }
+});
+
+academicRouter.get('/classrooms/:id/attendance-report', async (req: AuthRequest, res) => {
+  try {
+    const profile = req.profile!;
+    const classroomId = Number(req.params.id);
+    const [room] = await db.select().from(classrooms).where(eq(classrooms.id, classroomId));
+    if (!room) {
+      res.status(404).json({ error: 'Sala não encontrada.' });
+      return;
+    }
+
+    const allowed =
+      room.hostId === profile.id ||
+      (await hasInstitutionPermission(profile, room.institutionId, ['institution_admin', 'director', 'teacher', 'trainer']));
+    if (!allowed) {
+      res.status(403).json({ error: 'Sem permissão para consultar a lista de presenças.' });
+      return;
+    }
+
+    const rows = await db
+      .select({
+        studentId: classroomParticipants.profileId,
+        fullName: profiles.fullName,
+        email: profiles.email,
+        role: classroomParticipants.role,
+        presenceConfirmed: classroomParticipants.presenceConfirmed,
+        activeSeconds: classroomParticipants.activeSeconds,
+        leaveCount: classroomParticipants.leaveCount,
+        blockedForSession: classroomParticipants.blockedForSession,
+      })
+      .from(classroomParticipants)
+      .innerJoin(profiles, eq(classroomParticipants.profileId, profiles.id))
+      .where(
+        and(
+          eq(classroomParticipants.classroomId, classroomId),
+          eq(classroomParticipants.role, 'student'),
+        ),
+      );
+
+    const attendanceReport = rows
+      .map((p) => ({
+        studentId: p.studentId,
+        fullName: p.fullName,
+        email: p.email,
+        status: p.presenceConfirmed && !p.blockedForSession ? 'present' : 'absent',
+        presenceConfirmed: p.presenceConfirmed,
+        activeSeconds: p.activeSeconds,
+        durationMinutes: Math.max(1, Math.round(p.activeSeconds / 60)),
+        leaveCount: p.leaveCount,
+        blockedForSession: p.blockedForSession,
+      }))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, 'pt'));
+
+    res.json({ room, attendanceReport });
+  } catch (error) {
+    console.error('Error loading attendance report:', error);
+    res.status(500).json({ error: 'Erro ao obter lista de presenças.' });
   }
 });
 
@@ -1192,8 +1425,14 @@ academicRouter.patch('/classrooms/:id/status', async (req: AuthRequest, res) => 
     }
 
     const { status, isLocked, recordingConsent, allowStudentDraw } = req.body as Record<string, unknown>;
+    if (status === 'ended') {
+      const finalized = await finalizeRoomFromRealtime(classroomId);
+      res.json({ classroom: finalized.room, attendanceReport: finalized.attendanceReport });
+      return;
+    }
+
     const updates: Record<string, unknown> = {};
-    if (typeof status === 'string' && ['scheduled', 'live', 'ended'].includes(status)) {
+    if (typeof status === 'string' && ['scheduled', 'live'].includes(status)) {
       updates.status = status;
     }
     if (typeof isLocked === 'boolean') updates.isLocked = isLocked;

@@ -80,7 +80,28 @@ export interface Subject {
   name: string;
   code: string;
   description: string | null;
+  isTechnology?: boolean;
   syllabusUnits: string[];
+}
+
+export interface ClassroomSlide {
+  id: string;
+  title: string;
+  content?: string;
+  imageData?: string;
+  mimeType?: string;
+}
+
+export interface ClassroomAttendanceEntry {
+  studentId: number;
+  fullName: string;
+  email?: string;
+  status: 'present' | 'absent' | string;
+  presenceConfirmed: boolean;
+  activeSeconds: number;
+  durationMinutes: number;
+  leaveCount: number;
+  blockedForSession: boolean;
 }
 
 export interface Classroom {
@@ -88,6 +109,7 @@ export interface Classroom {
   institutionId: number;
   subjectId: number;
   subjectName?: string;
+  subjectIsTechnology?: boolean;
   classId: number | null;
   hostId: number;
   hostName?: string;
@@ -104,6 +126,8 @@ export interface Classroom {
   isLocked: boolean;
   recordingConsent: boolean;
   allowStudentDraw: boolean;
+  slides?: ClassroomSlide[];
+  activeSlideIndex?: number;
 }
 
 export interface Assignment {

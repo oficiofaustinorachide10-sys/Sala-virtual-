@@ -79,6 +79,7 @@ export const AcademicModules: React.FC<AcademicModulesProps> = ({
   const [subCourseId, setSubCourseId] = useState<number>(0);
   const [subName, setSubName] = useState('');
   const [subCode, setSubCode] = useState('');
+  const [subIsTech, setSubIsTech] = useState(false);
   const [subUnits, setSubUnits] = useState('Unidade 1: Fundamentos\nUnidade 2: Aplicação Prática');
 
   // Assignment creation & submission
@@ -241,12 +242,14 @@ export const AcademicModules: React.FC<AcademicModulesProps> = ({
         courseId: subCourseId,
         name: subName,
         code: subCode,
+        isTechnology: subIsTech,
         syllabusUnits: subUnits.split('\n').map((s) => s.trim()).filter(Boolean),
       }),
     });
     if (res.ok) {
       setSubName('');
       setSubCode('');
+      setSubIsTech(false);
       setFeedbackMsg('Disciplina criada e associada ao curso.');
       await loadData();
     }
@@ -651,12 +654,24 @@ export const AcademicModules: React.FC<AcademicModulesProps> = ({
                 placeholder="Uma unidade temática por linha"
                 className="w-full px-3 py-2 text-sm bg-[#F3F6FA] dark:bg-[#0B1626] border border-slate-300 dark:border-[#1E3554] rounded-lg"
               />
-              <button
-                type="submit"
-                className="px-4 py-2 bg-[#1769AA] text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                Adicionar Disciplina
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={subIsTech}
+                    onChange={(e) => setSubIsTech(e.target.checked)}
+                  />
+                  <span>
+                    Disciplina da área de Tecnologia (activa partilha e gravação de ecrã nas salas virtuais)
+                  </span>
+                </label>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-[#1769AA] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Adicionar Disciplina
+                </button>
+              </div>
             </form>
           )}
 
@@ -673,6 +688,7 @@ export const AcademicModules: React.FC<AcademicModulesProps> = ({
                 >
                   <p className="text-xs text-slate-500">
                     {sub.code} · {sub.courseTitle} · Prof. {sub.teacherName}
+                    {sub.isTechnology ? ' · Área Tecnológica (Ecrã/Gravação activos)' : ' · Slideshow e Documentos'}
                   </p>
                   <h3 className="font-display text-lg font-bold text-[#102D50] dark:text-white">{sub.name}</h3>
                   <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-300 border-t border-slate-100 dark:border-[#1E3554] pt-3">
